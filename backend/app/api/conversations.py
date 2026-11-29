@@ -4,7 +4,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage
@@ -13,8 +13,18 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
+from app.agents.orchestrator import (
+    AgentError,
+    AgentModelError,
+    AgentStepLimitExceeded,
+    AgentTimedOut,
+    run_agent,
+)
+from app.agents.tools import CitationRegistry, build_tools
 from app.api.deps import get_current_user
 from app.api.rate_limit import rate_limit_chat
+from app.core.config import settings
+from app.core.observability import track_llm_call
 from app.db.models import Conversation, User
 from app.db.session import get_db, get_sessionmaker
 from app.schemas.chat import (
@@ -67,7 +77,7 @@ async def prepare_turn(
     await add_message(db, conversation_id, "user", data.content)
     history = await load_history(db, conversation_id)
 
-    if not data.use_documents:
+    if not data.use_documents or data.use_agent:
         return to_lc_messages(history), None
 
     try:
@@ -117,12 +127,16 @@ async def create_conversation(
 
 @router.get("", response_model=list[ConversationOut])
 async def list_conversations(
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
 ):
     result = await db.scalars(
         select(Conversation)
         .where(Conversation.user_id == user.id)
-        .order_by(Conversation.created_at.desc())
+        .order_by(Conversation.created_at.desc(), Conversation.id.desc())
+        .limit(limit)
+        .offset(offset)
     )
     return result.all()
 
@@ -178,8 +192,45 @@ async def send_message(
     qdrant: AsyncQdrantClient = Depends(get_qdrant),
 ):
     messages, sources = await prepare_turn(conversation_id, data, db, user, embedder, qdrant)
+    if data.use_agent:
+        citations = CitationRegistry()
+        tools = build_tools(
+            user_id=user.id,
+            embedder=embedder,
+            qdrant=qdrant,
+            citations=citations,
+            include_document_search=data.use_documents,
+            document_ids=data.document_ids,
+        )
+        try:
+            async with track_llm_call("agent"):
+                text = await run_agent(
+                    llm,
+                    messages,
+                    tools,
+                    max_steps=settings.agent_max_steps,
+                    timeout_seconds=settings.agent_timeout_seconds,
+                )
+        except AgentStepLimitExceeded as exc:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY, "Agent reached its tool-call limit"
+            ) from exc
+        except AgentTimedOut as exc:
+            raise HTTPException(
+                status.HTTP_504_GATEWAY_TIMEOUT, "Agent execution timed out"
+            ) from exc
+        except AgentModelError as exc:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Agent request failed") from exc
+        except AgentError as exc:
+            logger.exception("Agent failed for conversation %s", conversation_id)
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Agent request failed") from exc
+        return await add_message(
+            db, conversation_id, "assistant", text, citations.sources or None
+        )
+
     try:
-        reply = await llm.ainvoke(messages)
+        async with track_llm_call("chat"):
+            reply = await llm.ainvoke(messages)
     except Exception as exc:  # narrowed to groq/httpx errors in Phase 5
         logger.exception("LLM call failed for conversation %s", conversation_id)
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "LLM request failed") from exc
@@ -204,6 +255,12 @@ async def stream_message(
     qdrant: AsyncQdrantClient = Depends(get_qdrant),
     sessionmaker: async_sessionmaker[AsyncSession] = Depends(get_sessionmaker),
 ):
+    if data.use_agent:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "Agent mode is not available for streaming chat yet",
+        )
+
     # 404 / 422 / 503 are raised here, before any bytes are streamed
     messages, sources = await prepare_turn(conversation_id, data, db, user, embedder, qdrant)
 
@@ -213,10 +270,11 @@ async def stream_message(
             if sources is not None:
                 yield sse("sources", {"sources": sources})
 
-            async for chunk in llm.astream(messages):
-                if isinstance(chunk.content, str) and chunk.content:
-                    parts.append(chunk.content)
-                    yield sse("token", {"text": chunk.content})
+            async with track_llm_call("stream"):
+                async for chunk in llm.astream(messages):
+                    if isinstance(chunk.content, str) and chunk.content:
+                        parts.append(chunk.content)
+                        yield sse("token", {"text": chunk.content})
 
             text = "".join(parts)
             if not text.strip():

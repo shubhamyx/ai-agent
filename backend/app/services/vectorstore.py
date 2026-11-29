@@ -74,18 +74,18 @@ async def upsert_chunks(
 ) -> None:
     points = [
         PointStruct(
-            id=str(uuid.uuid4()),
+            id=str(uuid.uuid5(document_id, f"chunk:{chunk.chunk_index}")),
             vector=vec,
             payload={
                 "user_id": str(user_id),
                 "document_id": str(document_id),
                 "filename": filename,
-                "page": c.page,
-                "chunk_index": c.chunk_index,
-                "text": c.text,
+                "page": chunk.page,
+                "chunk_index": chunk.chunk_index,
+                "text": chunk.text,
             },
         )
-        for c, vec in zip(chunks, vectors, strict=True)
+        for chunk, vec in zip(chunks, vectors, strict=True)
     ]
     for i in range(0, len(points), UPSERT_BATCH):
         await client.upsert(

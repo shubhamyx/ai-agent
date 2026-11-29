@@ -1,3 +1,5 @@
+from redis.exceptions import RedisError
+
 from app.core.config import settings
 
 
@@ -84,6 +86,37 @@ async def test_registration_is_rate_limited_by_client_ip(client, monkeypatch):
     )
     assert limited.status_code == 429
     assert "Retry-After" in limited.headers
+
+
+async def test_auth_rate_limit_fails_closed_when_redis_is_unavailable(
+    client, fake_redis, monkeypatch
+):
+    def fail_pipeline(*args, **kwargs):
+        raise RedisError("redis is down")
+
+    monkeypatch.setattr(settings, "rate_limit_fail_open", False)
+    monkeypatch.setattr(fake_redis, "pipeline", fail_pipeline)
+    response = await client.post(
+        "/auth/login",
+        data={"username": "a@example.com", "password": "password123"},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Rate limiting temporarily unavailable"
+
+
+async def test_auth_rate_limit_can_explicitly_fail_open(client, fake_redis, monkeypatch):
+    def fail_pipeline(*args, **kwargs):
+        raise RedisError("redis is down")
+
+    monkeypatch.setattr(settings, "rate_limit_fail_open", True)
+    monkeypatch.setattr(fake_redis, "pipeline", fail_pipeline)
+    response = await client.post(
+        "/auth/login",
+        data={"username": "a@example.com", "password": "wrongpass1"},
+    )
+
+    assert response.status_code == 401
 
 
 async def test_logout_tells_client_to_discard_token(client):

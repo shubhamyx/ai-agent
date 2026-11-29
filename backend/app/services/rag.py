@@ -44,12 +44,15 @@ def to_sources(hits: list[Hit]) -> list[dict]:
     return [
         {
             "index": i,
+            "kind": "document",
             "document_id": h.document_id,
             "filename": h.filename,
             "page": h.page,
             "chunk_index": h.chunk_index,
             "score": round(h.score, 4),
             "snippet": h.text[:SNIPPET_CHARS],
+            "url": None,
+            "title": None,
         }
         for i, h in enumerate(hits, 1)
     ]

@@ -2,7 +2,9 @@ import json
 import uuid
 from types import SimpleNamespace
 
-from app.api import rate_limit
+from redis.exceptions import RedisError
+
+from app.api import conversations as conversations_api, rate_limit
 from app.core.config import settings
 from app.services.llm import SYSTEM_PROMPT
 
@@ -47,6 +49,8 @@ async def test_send_message_returns_reply_and_persists(client, make_user, fake_l
     ]
     conv = (await client.get(f"/conversations/{cid}", headers=h)).json()
     assert conv["title"] == "Hi there"
+    metrics = await client.get("/metrics")
+    assert 'ai_agent_llm_calls_total{mode="chat",outcome="success"}' in metrics.text
 
 
 async def test_history_is_sent_to_llm(client, make_user, fake_llm):
@@ -122,6 +126,93 @@ async def test_llm_failure_is_502_and_keeps_user_message(client, make_user, fake
     assert [(m["role"], m["content"]) for m in msgs] == [("user", "hi")]
 
 
+async def test_agent_mode_is_opt_in_and_persists_response(
+    client, make_user, fake_llm, monkeypatch
+):
+    headers = await make_user()
+    cid = await new_conversation(client, headers)
+    calls = []
+    registries = []
+
+    async def fake_run_agent(llm, messages, tools, *, max_steps, timeout_seconds):
+        calls.append((llm, messages, tools, max_steps, timeout_seconds))
+        registries[0].add(
+            ("web", "https://example.test"),
+            {
+                "kind": "web",
+                "url": "https://example.test",
+                "title": "Example source",
+                "score": 0.9,
+                "snippet": "An example result",
+            },
+        )
+        return "Calculated with a tool."
+
+    original_build_tools = conversations_api.build_tools
+
+    def capture_build_tools(**kwargs):
+        registries.append(kwargs["citations"])
+        return original_build_tools(**kwargs)
+
+    monkeypatch.setattr(settings, "tavily_api_key", None)
+    monkeypatch.setattr(conversations_api, "build_tools", capture_build_tools)
+    monkeypatch.setattr(conversations_api, "run_agent", fake_run_agent)
+
+    response = await client.post(
+        f"/conversations/{cid}/messages",
+        json={
+            "content": "Calculate 2 + 2",
+            "use_agent": True,
+            "use_documents": True,
+            "document_ids": [str(uuid.uuid4())],
+        },
+        headers=headers,
+    )
+
+    assert response.status_code == 201
+    assert response.json()["content"] == "Calculated with a tool."
+    assert response.json()["sources"][0]["kind"] == "web"
+    assert response.json()["sources"][0]["url"] == "https://example.test"
+    assert len(calls) == 1
+    assert [tool.name for tool in calls[0][2]] == ["calculator", "search_documents"]
+    assert calls[0][3:] == (settings.agent_max_steps, settings.agent_timeout_seconds)
+    assert fake_llm.calls == []
+
+
+async def test_agent_tools_endpoint_reports_missing_web_search_key(
+    client, make_user, monkeypatch
+):
+    headers = await make_user()
+    monkeypatch.setattr(settings, "tavily_api_key", None)
+
+    response = await client.get("/agents/tools", headers=headers)
+
+    assert response.status_code == 200
+    tools = {item["name"]: item for item in response.json()}
+    assert tools["calculator"]["available"] is True
+    assert tools["search_documents"]["available"] is True
+    assert tools["search_documents"]["request_flag"] == "use_documents"
+    assert tools["web_search"]["available"] is False
+    assert tools["web_search"]["reason"] == "TAVILY_API_KEY is not configured"
+
+
+async def test_stream_rejects_agent_mode_until_agent_streaming_is_supported(
+    client, make_user, fake_llm
+):
+    headers = await make_user()
+    cid = await new_conversation(client, headers)
+
+    response = await client.post(
+        f"/conversations/{cid}/messages/stream",
+        json={"content": "Use a tool", "use_agent": True},
+        headers=headers,
+    )
+
+    assert response.status_code == 422
+    assert "not available for streaming" in response.json()["detail"]
+    assert fake_llm.calls == []
+
+
 # ---------- streaming ----------
 
 
@@ -183,4 +274,25 @@ async def test_rate_limit_returns_429_per_user(client, make_user, monkeypatch):
 
     r = await client.post(f"/conversations/{b_cid}/messages", json={"content": "hi"}, headers=bob)
     assert r.status_code == 201  # bob has his own budget
+
+
+async def test_chat_rate_limit_fails_closed_when_redis_is_unavailable(
+    client, make_user, fake_redis, monkeypatch
+):
+    def fail_pipeline(*args, **kwargs):
+        raise RedisError("redis is down")
+
+    headers = await make_user()
+    cid = await new_conversation(client, headers)
+    monkeypatch.setattr(settings, "rate_limit_fail_open", False)
+    monkeypatch.setattr(fake_redis, "pipeline", fail_pipeline)
+
+    response = await client.post(
+        f"/conversations/{cid}/messages",
+        json={"content": "Hello"},
+        headers=headers,
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Rate limiting temporarily unavailable"
     

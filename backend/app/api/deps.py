@@ -26,6 +26,17 @@ async def get_current_user(
     except (jwt.PyJWTError, KeyError, ValueError):
         raise unauthorized
     user = await db.get(User, user_id)
-    if user is None:
+    if user is None or not user.is_active:
         raise unauthorized
+    return user
+
+
+async def get_admin_user(
+    user: User = Depends(get_current_user),
+) -> User:
+    if user.role != "admin":
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Administrator access required",
+        )
     return user

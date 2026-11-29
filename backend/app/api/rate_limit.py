@@ -26,9 +26,17 @@ async def rate_limit_chat(
             pipe.incr(key)
             pipe.expire(key, WINDOW_SECONDS)
             count, _ = await pipe.execute()
-    except RedisError:
-        logger.warning("Rate limiter unavailable, allowing request", exc_info=True)
-        return
+    except RedisError as exc:
+        logger.warning(
+            "Rate limiter unavailable",
+            extra={"fail_open": settings.rate_limit_fail_open},
+            exc_info=True,
+        )
+        if settings.rate_limit_fail_open:
+            return
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Rate limiting temporarily unavailable"
+        ) from exc
 
     if count > settings.chat_rate_limit_per_minute:
         raise HTTPException(
@@ -52,12 +60,17 @@ async def _rate_limit_auth(
             pipe.incr(key)
             pipe.expire(key, WINDOW_SECONDS)
             count, _ = await pipe.execute()
-    except RedisError:
+    except RedisError as exc:
         logger.warning(
-            "Authentication rate limiter unavailable, allowing request",
+            "Authentication rate limiter unavailable",
+            extra={"fail_open": settings.rate_limit_fail_open},
             exc_info=True,
         )
-        return
+        if settings.rate_limit_fail_open:
+            return
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Rate limiting temporarily unavailable"
+        ) from exc
 
     if count > limit:
         raise HTTPException(

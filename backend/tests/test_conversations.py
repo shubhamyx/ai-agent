@@ -18,6 +18,28 @@ async def test_crud(client, make_user):
     assert (await client.get(f"/conversations/{cid}", headers=h)).status_code == 404
 
 
+async def test_conversation_list_paginates_with_stable_offsets(client, make_user):
+    headers = await make_user()
+    created_ids = []
+    for index in range(3):
+        response = await client.post(
+            "/conversations", json={"title": f"Conversation {index}"}, headers=headers
+        )
+        created_ids.append(response.json()["id"])
+
+    first_page = await client.get("/conversations?limit=2", headers=headers)
+    second_page = await client.get("/conversations?limit=2&offset=2", headers=headers)
+
+    first_ids = [item["id"] for item in first_page.json()]
+    second_ids = [item["id"] for item in second_page.json()]
+    assert len(first_ids) == 2
+    assert len(second_ids) == 1
+    assert set(first_ids).isdisjoint(second_ids)
+    assert set(first_ids + second_ids) == set(created_ids)
+    assert (await client.get("/conversations?limit=0", headers=headers)).status_code == 422
+    assert (await client.get("/conversations?offset=-1", headers=headers)).status_code == 422
+
+
 async def test_user_isolation(client, make_user):
     h1 = await make_user("a@example.com")
     h2 = await make_user("b@example.com")

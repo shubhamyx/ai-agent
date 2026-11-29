@@ -20,6 +20,7 @@ class ConversationUpdate(BaseModel):
 class MessageCreate(BaseModel):
     content: MessageText
     use_documents: bool = False
+    use_agent: bool = False
     # restrict retrieval to these documents; None = all of the user's documents
     document_ids: list[uuid.UUID] | None = Field(default=None, max_length=20)
 
@@ -33,12 +34,10 @@ class SourceOut(BaseModel):
     kind: Literal["document", "web"] = "document"
     snippet: str
     score: float | None = None
-    # document sources
     document_id: uuid.UUID | None = None
     filename: str | None = None
     page: int | None = None
     chunk_index: int | None = None
-    # web sources
     url: str | None = None
     title: str | None = None
 
