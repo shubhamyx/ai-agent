@@ -1,5 +1,5 @@
 import uuid
-
+import re
 from qdrant_client import AsyncQdrantClient
 
 from app.core.config import settings
